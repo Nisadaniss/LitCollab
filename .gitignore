@@ -57,3 +57,13 @@ app.*.map.json
 build/
 node_modules/
 supabase/.temp/
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*service-account*.json
+.dart_tool/
+build/
+supabase/.temp/
