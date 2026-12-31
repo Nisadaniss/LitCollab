@@ -1,0 +1,9 @@
+private-pdf-storage/
+*.log
+*.tmp
+target/
+.env
+.env.*
+!.env.example
+*-service-account*.json
+*service-account*.json
