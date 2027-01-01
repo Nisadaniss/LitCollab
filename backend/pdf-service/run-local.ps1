@@ -14,11 +14,13 @@ if (-not $env:PDF_TEMP_ROOT) { $env:PDF_TEMP_ROOT = './private-pdf-storage/tmp' 
 
 $mavenCommand = Get-Command mvn.cmd -ErrorAction SilentlyContinue
 if ($mavenCommand) {
-    & $mavenCommand.Source spring-boot:run
+    $maven = $mavenCommand.Source
 } else {
-    $knownMaven = Join-Path $env:ProgramFiles 'JetBrains\IntelliJ IDEA Community Edition 2025.2.4\plugins\maven\lib\maven3\bin\mvn.cmd'
-    if (-not (Test-Path -LiteralPath $knownMaven -PathType Leaf)) {
-        throw 'Maven was not found. Install Maven or set PATH to the IntelliJ bundled Maven directory.'
-    }
-    & $knownMaven spring-boot:run
+    $candidates = Get-ChildItem (Join-Path $env:ProgramFiles 'JetBrains') -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'plugins\maven\lib\maven3\bin\mvn.cmd' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    $maven = $candidates | Select-Object -First 1
+    if (-not $maven) { throw 'Maven bulunamadı. Maven kurun veya IntelliJ Maven yolunu PATH içine ekleyin.' }
 }
+& $maven spring-boot:run
+if ($LASTEXITCODE -ne 0) { throw 'PDF servisi başlatılamadı.' }

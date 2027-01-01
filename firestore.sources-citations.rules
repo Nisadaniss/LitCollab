@@ -1,0 +1,1305 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ORTAK GÜVENLİK
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // KULLANICILAR
+
+    match /users/{uid} {
+      allow get: if isOwner(uid);
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'platformRole', 'createdAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.platformRole == 'user'
+        && request.resource.data.createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // PROFİLLER
+
+    function validProfile(uid) {
+      let p = request.resource.data;
+
+      return p.keys().hasOnly([
+          'uid',
+          'displayName',
+          'university',
+          'department',
+          'bio',
+          'photoUrl',
+          'visibility'
+        ])
+        && p.uid == uid
+        && p.displayName is string
+        && p.displayName.size() > 0
+        && p.displayName.size() <= 120
+        && p.university is string
+        && p.department is string
+        && p.get('bio', '') is string
+        && p.get('bio', '').size() <= 1000
+        && p.get('photoUrl', '') is string
+        && p.visibility in ['public', 'private'];
+    }
+
+    match /user_profiles/{uid} {
+      allow read: if signedIn()
+        && (
+          isOwner(uid)
+          || resource.data.visibility == 'public'
+        );
+
+      allow create, update: if isOwner(uid)
+        && validProfile(uid);
+
+      allow delete: if false;
+    }
+
+    // FREE VE PREMIUM
+
+    match /subscriptions/{uid} {
+      allow get: if isOwner(uid);
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'plan', 'startedAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.plan == 'free'
+        && request.resource.data.startedAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // ÇALIŞMA ALANI ÜYELİĞİ
+
+    function memberPath(workspaceId, uid) {
+      return /databases/$(database)/documents/workspace_members/$(workspaceId + "_" + uid);
+    }
+
+    function isMember(workspaceId) {
+      return signedIn()
+        && exists(memberPath(workspaceId, request.auth.uid))
+        && get(memberPath(workspaceId, request.auth.uid))
+          .data.workspaceId == workspaceId
+        && get(memberPath(workspaceId, request.auth.uid))
+          .data.uid == request.auth.uid
+        && get(memberPath(workspaceId, request.auth.uid))
+          .data.role in ['owner', 'admin', 'member', 'viewer'];
+    }
+
+    function canEditWorkspace(workspaceId) {
+      return isMember(workspaceId)
+        && get(memberPath(workspaceId, request.auth.uid))
+          .data.role in ['owner', 'admin', 'member'];
+    }
+
+    // ÇALIŞMA ALANLARI
+
+    function validWorkspace() {
+      let w = request.resource.data;
+
+      return w.keys().hasOnly([
+          'title',
+          'description',
+          'type',
+          'visibility',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && w.title is string
+        && w.title.size() > 0
+        && w.title.size() <= 120
+        && w.description is string
+        && w.description.size() <= 500
+        && w.type in ['individual', 'shared']
+        && w.visibility in ['private', 'workspace_private']
+        && (
+          w.type == 'shared'
+          || w.visibility == 'private'
+        );
+    }
+
+    match /workspaces/{workspaceId} {
+
+      allow read: if signedIn()
+        && (
+          resource.data.ownerUid == request.auth.uid
+          || isMember(workspaceId)
+        );
+
+      allow create: if signedIn()
+        && validWorkspace()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && getAfter(memberPath(workspaceId, request.auth.uid))
+          .data.role == 'owner'
+        && getAfter(memberPath(workspaceId, request.auth.uid))
+          .data.workspaceId == workspaceId
+        && getAfter(memberPath(workspaceId, request.auth.uid))
+          .data.uid == request.auth.uid;
+
+      allow update: if signedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && validWorkspace()
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'title',
+            'description',
+            'visibility',
+            'updatedAt'
+          ])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ÜYELER
+
+    match /workspace_members/{memberId} {
+
+      allow read: if signedIn()
+        && (
+          resource.data.uid == request.auth.uid
+          || isMember(resource.data.workspaceId)
+        );
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'workspaceId',
+          'uid',
+          'role',
+          'joinedAt'
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && memberId == request.resource.data.workspaceId
+          + "_" + request.auth.uid
+        && request.resource.data.role == 'owner'
+        && request.resource.data.joinedAt == request.time
+        && !exists(
+          /databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)
+        ).data.ownerUid == request.auth.uid;
+
+
+      // Davet kabulü ile üyelik oluşturma
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'workspaceId', 'uid', 'role', 'joinedAt'
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role == 'member'
+        && request.resource.data.joinedAt == request.time
+        && memberId == request.resource.data.workspaceId
+          + "_" + request.auth.uid
+        && get(invitationPath(memberId)).data.status == 'pending'
+        && get(invitationPath(memberId)).data.toUid == request.auth.uid
+        && get(invitationPath(memberId)).data.workspaceId
+          == request.resource.data.workspaceId
+        && getAfter(invitationPath(memberId)).data.status == 'accepted';
+      allow update: if signedIn()
+  && isMember(resource.data.workspaceId)
+  && get(memberPath(
+    resource.data.workspaceId,
+    request.auth.uid
+  )).data.role == 'owner'
+  && get(
+    /databases/$(database)/documents/workspaces/$(resource.data.workspaceId)
+  ).data.type == 'shared'
+  && resource.data.role in ['admin', 'member', 'viewer']
+  && request.resource.data.role in ['admin', 'member', 'viewer']
+  && request.resource.data.diff(resource.data)
+    .affectedKeys().hasOnly(['role']);
+
+allow delete: if signedIn()
+  && isMember(resource.data.workspaceId)
+  && get(
+    /databases/$(database)/documents/workspaces/$(resource.data.workspaceId)
+  ).data.type == 'shared'
+  && (
+    (
+      get(memberPath(
+        resource.data.workspaceId,
+        request.auth.uid
+      )).data.role == 'owner'
+      && resource.data.role in ['admin', 'member', 'viewer']
+    )
+    ||
+    (
+      get(memberPath(
+        resource.data.workspaceId,
+        request.auth.uid
+      )).data.role == 'admin'
+      && resource.data.role in ['member', 'viewer']
+    )
+  )
+  && capacityReleased(
+    resource.data.workspaceId,
+    resource.data.workspaceId + "_" + resource.data.uid
+  );
+    }
+
+    // BELGELER VE SÜRÜM GEÇMİŞİ
+
+    function documentPath(documentId) {
+      return /databases/$(database)/documents/workspace_documents/$(documentId);
+    }
+
+    function versionPath(documentId, revision) {
+      return /databases/$(database)/documents/document_versions/$(documentId + "_" + string(revision));
+    }
+
+    function validDocument() {
+      let d = request.resource.data;
+
+      return d.keys().hasOnly([
+          'workspaceId',
+          'title',
+          'content',
+          'updatedBy',
+          'updatedAt',
+          'revision'
+        ])
+        && d.workspaceId is string
+        && d.title is string
+        && d.title.size() > 0
+        && d.title.size() <= 120
+        && d.content is string
+        && d.content.size() <= 200000
+        && d.updatedBy == request.auth.uid
+        && d.updatedAt == request.time
+        && d.revision is int
+        && d.revision >= 1;
+    }
+
+    function hasNewVersion(documentId) {
+      let d = request.resource.data;
+      let v = getAfter(
+        versionPath(documentId, d.revision)
+      ).data;
+
+      return v.documentId == documentId
+        && v.versionNo == d.revision
+        && v.title == d.title
+        && v.content == d.content
+        && v.authorUid == request.auth.uid
+        && v.createdAt == request.time;
+    }
+
+    match /workspace_documents/{documentId} {
+
+      allow read: if signedIn()
+        && isMember(resource.data.workspaceId);
+
+      allow create: if signedIn()
+        && validDocument()
+        && canEditWorkspace(
+          request.resource.data.workspaceId
+        )
+        && request.resource.data.revision == 1
+        && hasNewVersion(documentId);
+
+      allow update: if signedIn()
+        && canEditWorkspace(resource.data.workspaceId)
+        && validDocument()
+        && request.resource.data.workspaceId
+          == resource.data.workspaceId
+        && request.resource.data.revision
+          == resource.data.revision + 1
+        && hasNewVersion(documentId);
+
+      allow delete: if false;
+    }
+
+    function validNewVersion() {
+      let v = request.resource.data;
+      let d = getAfter(documentPath(v.documentId)).data;
+
+      return d.updatedBy == request.auth.uid
+        && d.updatedAt == request.time
+        && d.revision == v.versionNo
+        && d.title == v.title
+        && d.content == v.content
+        && canEditWorkspace(d.workspaceId);
+    }
+
+    match /document_versions/{versionId} {
+
+      allow read: if signedIn()
+        && hasPremium(request.auth.uid)
+        && isMember(
+          get(documentPath(resource.data.documentId))
+            .data.workspaceId
+        );
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'documentId',
+          'versionNo',
+          'title',
+          'content',
+          'authorUid',
+          'createdAt'
+        ])
+        && request.resource.data.documentId is string
+        && request.resource.data.versionNo is int
+        && versionId == request.resource.data.documentId
+          + "_" + string(request.resource.data.versionNo)
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && validNewVersion();
+
+      allow update, delete: if false;
+    }
+
+    // MAKALELER VE KAYNAKLAR
+
+    match /articles/{articleId} {
+      allow read: if signedIn();
+
+      allow write: if false;
+    }
+
+    // ÇALIŞMA KAYNAKLARI VE BELGEYE BAĞLI ALINTILAR
+    function sourcePath(id) {
+      return /databases/$(database)/documents/workspace_articles/$(id);
+    }
+
+    function citationPath(id) {
+      return /databases/$(database)/documents/citations/$(id);
+    }
+
+    function documentSourcePath(id) {
+      return /databases/$(database)/documents/document_sources/$(id);
+    }
+
+    function sourceNumberPath(id) {
+      return /databases/$(database)/documents/document_source_numbers/$(id);
+    }
+
+    function docSourceKey(documentId, sourceId) {
+      return string(documentId.size()) + "_" + documentId + "_" + sourceId;
+    }
+
+    function docNumberKey(documentId, sourceNo) {
+      return string(documentId.size()) + "_" + documentId + "_" + string(sourceNo);
+    }
+
+    function sourceForDocument(documentId, sourceId) {
+      let d = get(documentPath(documentId)).data;
+      let s = get(sourcePath(sourceId)).data;
+      return d.workspaceId == s.workspaceId && canEditWorkspace(d.workspaceId);
+    }
+
+    function validSourceCountUpdate(sourceId) {
+      let s = request.resource.data;
+      let previous = resource.data.get('citationCount', 0);
+      let cid = s.lastCitationId;
+      let adding = !exists(citationPath(cid))
+        && existsAfter(citationPath(cid))
+        && getAfter(citationPath(cid)).data.sourceId == sourceId;
+      let removing = exists(citationPath(cid))
+        && !existsAfter(citationPath(cid))
+        && get(citationPath(cid)).data.sourceId == sourceId;
+      return s.diff(resource.data).affectedKeys().hasOnly(['citationCount', 'lastCitationId'])
+        && s.citationCount is int && s.citationCount >= 0
+        && cid is string
+        && ((adding && s.citationCount == previous + 1)
+          || (removing && s.citationCount == previous - 1));
+    }
+
+    match /workspace_articles/{sourceId} {
+      allow read: if signedIn() && isMember(resource.data.workspaceId);
+      // PDF kaynaklarını yalnızca Spring Boot oluşturur ve kaldırır.
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'workspaceId', 'articleId', 'articleTitle', 'articleAuthors',
+          'articleYear', 'articleDoi', 'articleUrl', 'addedBy', 'addedAt', 'citationCount'
+        ])
+        && request.resource.data.workspaceId is string
+        && request.resource.data.articleId is string
+        && request.resource.data.articleId.matches(
+          '^([0-9]{4}[.][0-9]{4,5}|[a-z-]+~[0-9]{7})(v[0-9]+)?$'
+        )
+        && sourceId == "a_" + string(request.resource.data.workspaceId.size())
+          + "_" + request.resource.data.workspaceId + "_" + request.resource.data.articleId
+        && canEditWorkspace(request.resource.data.workspaceId)
+        && request.resource.data.articleTitle is string
+        && request.resource.data.articleTitle.size() > 0
+        && request.resource.data.articleTitle.size() <= 500
+        && request.resource.data.articleAuthors is string
+        && request.resource.data.articleAuthors.size() <= 4000
+        && request.resource.data.articleYear is int
+        && request.resource.data.articleYear >= 1900 && request.resource.data.articleYear <= 2200
+        && request.resource.data.articleDoi is string
+        && request.resource.data.articleDoi.size() <= 300
+        && request.resource.data.articleUrl == "https://arxiv.org/abs/"
+          + request.resource.data.articleId.replace('~', '/')
+        && request.resource.data.addedBy == request.auth.uid
+        && request.resource.data.addedAt == request.time
+        && request.resource.data.citationCount == 0;
+      allow update: if signedIn()
+        && canEditWorkspace(resource.data.workspaceId)
+        && validSourceCountUpdate(sourceId);
+      allow delete: if signedIn()
+        && 'articleId' in resource.data
+        && canEditWorkspace(resource.data.workspaceId)
+        && resource.data.get('citationCount', 0) == 0;
+    }
+
+    function validDocumentSourceMapping(m) {
+      return m.keys().hasOnly(['documentId', 'sourceId', 'sourceNo'])
+        && m.documentId is string && m.sourceId is string
+        && m.sourceNo is int && m.sourceNo > 0 && m.sourceNo <= 10000
+        && sourceForDocument(m.documentId, m.sourceId);
+    }
+
+    function sameSourceMapping(a, b) {
+      return a.documentId == b.documentId
+        && a.sourceId == b.sourceId && a.sourceNo == b.sourceNo;
+    }
+
+    match /document_sources/{id} {
+      allow read: if signedIn()
+        && isMember(get(documentPath(resource.data.documentId)).data.workspaceId);
+      allow create: if signedIn()
+        && validDocumentSourceMapping(request.resource.data)
+        && id == docSourceKey(request.resource.data.documentId, request.resource.data.sourceId)
+        && sameSourceMapping(request.resource.data, getAfter(sourceNumberPath(
+          docNumberKey(request.resource.data.documentId, request.resource.data.sourceNo)
+        )).data);
+      allow update, delete: if false;
+    }
+
+    match /document_source_numbers/{id} {
+      allow read: if signedIn()
+        && isMember(get(documentPath(resource.data.documentId)).data.workspaceId);
+      allow create: if signedIn()
+        && validDocumentSourceMapping(request.resource.data)
+        && id == docNumberKey(request.resource.data.documentId, request.resource.data.sourceNo)
+        && sameSourceMapping(request.resource.data, getAfter(documentSourcePath(
+          docSourceKey(request.resource.data.documentId, request.resource.data.sourceId)
+        )).data);
+      allow update, delete: if false;
+    }
+
+    match /citations/{citationId} {
+      allow read: if signedIn()
+        && isMember(get(documentPath(resource.data.documentId)).data.workspaceId);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'documentId', 'sourceId', 'sourceNo', 'text', 'page', 'createdBy', 'createdAt'
+        ])
+        && request.resource.data.documentId is string
+        && request.resource.data.sourceId is string
+        && request.resource.data.sourceNo is int
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 20000
+        && request.resource.data.page is int && request.resource.data.page >= 0
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && sourceForDocument(request.resource.data.documentId, request.resource.data.sourceId)
+        && getAfter(documentSourcePath(docSourceKey(
+          request.resource.data.documentId, request.resource.data.sourceId
+        ))).data.sourceNo == request.resource.data.sourceNo
+        && getAfter(sourcePath(request.resource.data.sourceId)).data.lastCitationId == citationId
+        && getAfter(sourcePath(request.resource.data.sourceId)).data.citationCount
+          == get(sourcePath(request.resource.data.sourceId)).data.get('citationCount', 0) + 1;
+      allow delete: if signedIn()
+        && sourceForDocument(resource.data.documentId, resource.data.sourceId)
+        && getAfter(sourcePath(resource.data.sourceId)).data.lastCitationId == citationId
+        && getAfter(sourcePath(resource.data.sourceId)).data.citationCount
+          == get(sourcePath(resource.data.sourceId)).data.get('citationCount', 0) - 1;
+      allow update: if false;
+    }
+
+
+    // ÖZEL PDF METADATA
+
+    match /private_pdfs/{fileId} {
+      allow read, write: if false;
+    }
+
+    // DİĞER KOLEKSİYONLAR
+
+    function workspacePath(workspaceId) {
+  return /databases/$(database)/documents/workspaces/$(workspaceId);
+}
+
+function capacityPath(workspaceId) {
+  return /databases/$(database)/documents/workspace_capacity/$(workspaceId);
+}
+
+function invitationPath(invitationId) {
+  return /databases/$(database)/documents/workspace_invitations/$(invitationId);
+}
+
+function canInviteToWorkspace(workspaceId) {
+  return isMember(workspaceId)
+    && get(workspacePath(workspaceId)).data.type == 'shared'
+    && get(memberPath(workspaceId, request.auth.uid))
+      .data.role in ['owner', 'admin'];
+}
+
+function workspaceMemberLimit(workspaceId) {
+  let ownerUid = get(workspacePath(workspaceId)).data.ownerUid;
+  let subPath = /databases/$(database)/documents/subscriptions/$(ownerUid);
+
+  return exists(subPath)
+    && get(subPath).data.plan == 'premium'
+      ? 10
+      : 3;
+}
+
+function validCapacityReservation(workspaceId) {
+  let c = request.resource.data;
+  let invite = getAfter(invitationPath(c.lastInviteId)).data;
+
+  return c.keys().hasOnly([
+      'used', 'lastInviteId', 'updatedAt'
+    ])
+    && c.used is int
+    && c.used <= workspaceMemberLimit(workspaceId)
+    && c.updatedAt == request.time
+    && !exists(invitationPath(c.lastInviteId))
+    && invite.workspaceId == workspaceId
+    && invite.fromUid == request.auth.uid
+    && invite.status == 'pending';
+}
+
+match /workspace_capacity/{workspaceId} {
+  allow read: if canInviteToWorkspace(workspaceId);
+
+  allow create: if signedIn()
+    && canInviteToWorkspace(workspaceId)
+    && validCapacityReservation(workspaceId)
+    && request.resource.data.used == 2;
+
+  allow update: if signedIn() && (
+  (
+    canInviteToWorkspace(workspaceId)
+    && validCapacityReservation(workspaceId)
+    && request.resource.data.used == resource.data.used + 1
+  )
+  ||
+  validCapacityRelease(workspaceId)
+  ||
+  (
+    canInviteToWorkspace(workspaceId)
+    && validMemberRemovalCapacity(workspaceId)
+  )
+);
+
+  allow delete: if false;
+}
+
+match /workspace_invitations/{invitationId} {
+  allow read: if signedIn()
+    && (
+      resource.data.toUid == request.auth.uid
+      || resource.data.fromUid == request.auth.uid
+      || canInviteToWorkspace(resource.data.workspaceId)
+    );
+
+  allow create: if signedIn()
+    && request.resource.data.keys().hasOnly([
+      'workspaceId', 'fromUid', 'toUid',
+      'status', 'createdAt'
+    ])
+    && request.resource.data.workspaceId is string
+    && request.resource.data.toUid is string
+    && request.resource.data.fromUid == request.auth.uid
+    && request.resource.data.toUid != request.auth.uid
+    && invitationId == request.resource.data.workspaceId
+      + "_" + request.resource.data.toUid
+    && request.resource.data.status == 'pending'
+    && request.resource.data.createdAt == request.time
+    && canInviteToWorkspace(request.resource.data.workspaceId)
+    && exists(
+      /databases/$(database)/documents/users/$(request.resource.data.toUid)
+    )
+    && !exists(memberPath(
+      request.resource.data.workspaceId,
+      request.resource.data.toUid
+    ))
+    && getAfter(capacityPath(request.resource.data.workspaceId))
+      .data.lastInviteId == invitationId
+    && getAfter(capacityPath(request.resource.data.workspaceId))
+      .data.used == (
+        exists(capacityPath(request.resource.data.workspaceId))
+          ? get(capacityPath(request.resource.data.workspaceId)).data.used + 1
+          : 2
+      );
+
+  allow update: if signedIn()
+  && resource.data.status == 'pending'
+  && request.resource.data.diff(resource.data)
+    .affectedKeys().hasOnly(['status'])
+  && (
+    (
+      resource.data.toUid == request.auth.uid
+      && request.resource.data.status == 'accepted'
+      && !exists(memberPath(
+        resource.data.workspaceId,
+        resource.data.toUid
+      ))
+      && getAfter(memberPath(
+        resource.data.workspaceId,
+        resource.data.toUid
+      )).data.role == 'member'
+      && getAfter(memberPath(
+        resource.data.workspaceId,
+        resource.data.toUid
+      )).data.joinedAt == request.time
+    )
+    ||
+    (
+      resource.data.toUid == request.auth.uid
+      && request.resource.data.status == 'rejected'
+      && capacityReleased(
+        resource.data.workspaceId,
+        invitationId
+      )
+    )
+    ||
+    (
+      canInviteToWorkspace(resource.data.workspaceId)
+      && request.resource.data.status == 'cancelled'
+      && capacityReleased(
+        resource.data.workspaceId,
+        invitationId
+      )
+    )
+  );
+
+allow delete: if false;
+}
+    
+    function capacityReleased(workspaceId, invitationId) {
+  let before = get(capacityPath(workspaceId)).data;
+  let after = getAfter(capacityPath(workspaceId)).data;
+
+  return after.used == before.used - 1
+    && after.lastInviteId == invitationId
+    && after.updatedAt == request.time;
+}
+
+function validCapacityRelease(workspaceId) {
+  let c = request.resource.data;
+  let before = get(invitationPath(c.lastInviteId)).data;
+  let after = getAfter(invitationPath(c.lastInviteId)).data;
+
+  return c.keys().hasOnly(['used', 'lastInviteId', 'updatedAt'])
+    && c.used is int
+    && c.used >= 1
+    && c.used == resource.data.used - 1
+    && c.updatedAt == request.time
+    && before.workspaceId == workspaceId
+    && before.status == 'pending'
+    && (
+      (
+        before.toUid == request.auth.uid
+        && after.status == 'rejected'
+      )
+      ||
+      (
+        canInviteToWorkspace(workspaceId)
+        && after.status == 'cancelled'
+      )
+    );
+}
+
+function validMemberRemovalCapacity(workspaceId) {
+  let c = request.resource.data;
+  let invite = get(invitationPath(c.lastInviteId)).data;
+  let member = memberPath(workspaceId, invite.toUid);
+
+  return c.keys().hasOnly(['used', 'lastInviteId', 'updatedAt'])
+    && c.used is int
+    && c.used >= 1
+    && c.used == resource.data.used - 1
+    && c.updatedAt == request.time
+    && invite.workspaceId == workspaceId
+    && invite.status == 'accepted'
+    && exists(member)
+    && !existsAfter(member);
+}
+
+    // GÖREVLER VE GÖREV GEÇMİŞİ
+
+    function taskPath(taskId) {
+      return /databases/$(database)/documents/tasks/$(taskId);
+    }
+
+    function taskEventPath(taskId, revision) {
+      return /databases/$(database)/documents/task_assignments/$(taskId + "_" + string(revision));
+    }
+
+    function taskManager(workspaceId) {
+      return isMember(workspaceId)
+        && get(workspacePath(workspaceId)).data.type == 'shared'
+        && get(memberPath(workspaceId, request.auth.uid)).data.role in ['owner', 'admin'];
+    }
+
+    function validTaskAssignee(workspaceId, uid) {
+      let m = get(memberPath(workspaceId, uid)).data;
+      return m.workspaceId == workspaceId
+        && m.uid == uid
+        && m.role in ['owner', 'admin', 'member'];
+    }
+
+    function validTask() {
+      let t = request.resource.data;
+      return t.keys().hasOnly([
+          'workspaceId', 'title', 'description', 'dueDate',
+          'createdBy', 'assigneeUid', 'status', 'revision'
+        ])
+        && t.workspaceId is string
+        && t.title is string && t.title.size() > 0 && t.title.size() <= 120
+        && t.description is string && t.description.size() <= 2000
+        && t.dueDate is timestamp
+        && t.createdBy is string
+        && t.assigneeUid is string
+        && t.status in ['assigned', 'accepted', 'rejected', 'completed']
+        && t.revision is int && t.revision >= 1
+        && validTaskAssignee(t.workspaceId, t.assigneeUid);
+    }
+
+    function taskHasEvent(taskId) {
+      let t = request.resource.data;
+      let e = getAfter(taskEventPath(taskId, t.revision)).data;
+      return e.taskId == taskId
+        && e.revision == t.revision
+        && e.assigneeUid == t.assigneeUid
+        && e.status == t.status
+        && e.changedBy == request.auth.uid
+        && e.changedAt == request.time;
+    }
+
+    function validTaskTransition() {
+      let old = resource.data;
+      let next = request.resource.data;
+      return (
+          old.assigneeUid == request.auth.uid
+          && isMember(old.workspaceId)
+          && get(memberPath(old.workspaceId, request.auth.uid)).data.role in ['owner', 'admin', 'member']
+          && next.assigneeUid == old.assigneeUid
+          && (
+            (old.status == 'assigned' && next.status in ['accepted', 'rejected'])
+            || (old.status == 'accepted' && next.status == 'completed')
+          )
+        )
+        || (
+          taskManager(old.workspaceId)
+          && old.status == 'rejected'
+          && next.status == 'assigned'
+        );
+    }
+
+    match /tasks/{taskId} {
+      allow read: if signedIn() && isMember(resource.data.workspaceId);
+      allow create: if signedIn()
+        && validTask()
+        && taskManager(request.resource.data.workspaceId)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'assigned'
+        && request.resource.data.revision == 1
+        && taskHasEvent(taskId);
+      allow update: if signedIn()
+        && validTask()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['assigneeUid', 'status', 'revision'])
+        && request.resource.data.revision == resource.data.revision + 1
+        && validTaskTransition()
+        && taskHasEvent(taskId);
+      allow delete: if false;
+    }
+
+    function validTaskEvent(eventId) {
+      let e = request.resource.data;
+      let t = getAfter(taskPath(e.taskId)).data;
+      return e.keys().hasOnly([
+          'taskId', 'revision', 'assigneeUid', 'status', 'changedAt', 'changedBy'
+        ])
+        && e.taskId is string
+        && e.revision is int && e.revision >= 1
+        && eventId == e.taskId + "_" + string(e.revision)
+        && e.changedBy == request.auth.uid
+        && e.changedAt == request.time
+        && t.revision == e.revision
+        && t.assigneeUid == e.assigneeUid
+        && t.status == e.status
+        && (
+          (!exists(taskPath(e.taskId)) && e.revision == 1)
+          || (exists(taskPath(e.taskId))
+            && get(taskPath(e.taskId)).data.revision + 1 == e.revision)
+        );
+    }
+
+    match /task_assignments/{eventId} {
+      allow read: if signedIn()
+        && isMember(get(taskPath(resource.data.taskId)).data.workspaceId);
+      allow create: if signedIn() && validTaskEvent(eventId);
+      allow update, delete: if false;
+    }
+
+
+    // ARKADAŞLIK VE TAKİP
+    // İstek süresi createdAt + 5 gün olarak hesaplanır.
+    function socialUid(uid) {
+      return uid is string && uid.matches('^[A-Za-z0-9_-]{1,128}$');
+    }
+
+    function pairKey(a, b) {
+      return a < b
+        ? string(a.size()) + "_" + a + "_" + b
+        : string(b.size()) + "_" + b + "_" + a;
+    }
+
+    function friendRequestPath(id) {
+      return /databases/$(database)/documents/friend_requests/$(id);
+    }
+
+    function friendshipPath(id) {
+      return /databases/$(database)/documents/friendships/$(id);
+    }
+
+    function validFriendRequest(id) {
+      let r = request.resource.data;
+      return r.keys().hasOnly(['fromUid', 'toUid', 'status', 'createdAt'])
+        && socialUid(r.fromUid) && socialUid(r.toUid)
+        && r.fromUid != r.toUid
+        && id == pairKey(r.fromUid, r.toUid)
+        && r.fromUid == request.auth.uid
+        && r.status == 'pending'
+        && r.createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && exists(/databases/$(database)/documents/users/$(r.toUid))
+        && !exists(friendshipPath(id));
+    }
+
+    function friendRequestActive(r) {
+      return request.time < r.createdAt + duration.value(5, 'd');
+    }
+
+    function friendshipMatches(id, a, b) {
+      let f = getAfter(friendshipPath(id)).data;
+      return f.uidA == (a < b ? a : b)
+        && f.uidB == (a < b ? b : a)
+        && f.createdAt == request.time;
+    }
+
+    match /friend_requests/{id} {
+      allow read: if signedIn()
+        && request.auth.uid in [resource.data.fromUid, resource.data.toUid];
+      allow create: if signedIn() && validFriendRequest(id);
+      allow update: if signedIn() && (
+        (
+          validFriendRequest(id)
+          && (resource.data.status in ['rejected', 'cancelled']
+            || (resource.data.status == 'pending' && !friendRequestActive(resource.data)))
+        )
+        ||
+        (
+          resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && (
+            (request.auth.uid == resource.data.fromUid
+              && request.resource.data.status == 'cancelled')
+            ||
+            (request.auth.uid == resource.data.toUid
+              && request.resource.data.status == 'rejected')
+            ||
+            (request.auth.uid == resource.data.toUid
+              && request.resource.data.status == 'accepted'
+              && friendRequestActive(resource.data)
+              && friendshipMatches(id, resource.data.fromUid, resource.data.toUid))
+          )
+        )
+      );
+      allow delete: if false;
+    }
+
+    match /friendships/{id} {
+      allow read: if signedIn()
+        && request.auth.uid in [resource.data.uidA, resource.data.uidB];
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uidA', 'uidB', 'createdAt'])
+        && socialUid(request.resource.data.uidA)
+        && socialUid(request.resource.data.uidB)
+        && request.resource.data.uidA < request.resource.data.uidB
+        && id == pairKey(request.resource.data.uidA, request.resource.data.uidB)
+        && request.resource.data.createdAt == request.time
+        && get(friendRequestPath(id)).data.status == 'pending'
+        && get(friendRequestPath(id)).data.toUid == request.auth.uid
+        && friendRequestActive(get(friendRequestPath(id)).data)
+        && getAfter(friendRequestPath(id)).data.status == 'accepted'
+        && id == pairKey(
+          get(friendRequestPath(id)).data.fromUid,
+          get(friendRequestPath(id)).data.toUid
+        );
+      allow update, delete: if false;
+    }
+
+    match /follows/{id} {
+      allow read: if signedIn()
+        && request.auth.uid in [resource.data.followerUid, resource.data.followedUid];
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['followerUid', 'followedUid', 'createdAt'])
+        && socialUid(request.resource.data.followerUid)
+        && socialUid(request.resource.data.followedUid)
+        && request.resource.data.followerUid == request.auth.uid
+        && request.resource.data.followerUid != request.resource.data.followedUid
+        && id == string(request.auth.uid.size()) + "_" + request.auth.uid
+          + "_" + request.resource.data.followedUid
+        && request.resource.data.createdAt == request.time
+        && get(/databases/$(database)/documents/user_profiles/$(request.resource.data.followedUid))
+          .data.visibility == 'public';
+      allow delete: if signedIn() && resource.data.followerUid == request.auth.uid;
+      allow update: if false;
+    }
+
+
+    // YORUMLAR
+    function commentTargetWorkspace(kind, id) {
+      return kind == 'document'
+        ? get(documentPath(id)).data.workspaceId
+        : get(taskPath(id)).data.workspaceId;
+    }
+
+    function commentTargetAuthor(kind, id) {
+      return kind == 'publication'
+        ? get(/databases/$(database)/documents/publications/$(id)).data.authorUid
+        : (kind == 'document'
+          ? get(documentPath(id)).data.updatedBy
+          : get(taskPath(id)).data.createdBy);
+    }
+
+    function canAccessCommentTarget(kind, id, uid) {
+      return kind == 'publication'
+        ? (
+          get(/databases/$(database)/documents/publications/$(id)).data.visibility == 'public'
+          || get(/databases/$(database)/documents/publications/$(id)).data.authorUid == uid
+        )
+        : recipientInWorkspace(uid, commentTargetWorkspace(kind, id));
+    }
+
+    function commentPath(id) {
+      return /databases/$(database)/documents/comments/$(id);
+    }
+
+    function validComment() {
+      let c = request.resource.data;
+      return c.keys().hasOnly([
+          'targetType', 'targetId', 'authorUid', 'anchorText',
+          'parentId', 'body', 'createdAt'
+        ])
+        && c.targetType in ['document', 'task', 'publication']
+        && c.targetId is string && c.targetId.size() > 0
+        && c.authorUid == request.auth.uid
+        && c.anchorText is string && c.anchorText.size() <= 1000
+        && c.parentId is string
+        && c.body is string && c.body.size() > 0 && c.body.size() <= 4000
+        && c.createdAt == request.time
+        && canAccessCommentTarget(c.targetType, c.targetId, request.auth.uid)
+        && (c.parentId == '' || (
+          get(commentPath(c.parentId)).data.targetType == c.targetType
+          && get(commentPath(c.parentId)).data.targetId == c.targetId
+        ));
+    }
+
+    match /comments/{commentId} {
+      allow read: if signedIn()
+        && resource.data.targetType in ['document', 'task', 'publication']
+        && canAccessCommentTarget(resource.data.targetType, resource.data.targetId, request.auth.uid);
+      allow create: if signedIn() && validComment();
+      allow update, delete: if false;
+    }
+
+    // UYGULAMA İÇİ BİLDİRİMLER
+    function recipientInWorkspace(uid, workspaceId) {
+      let m = get(memberPath(workspaceId, uid)).data;
+      return m.uid == uid && m.workspaceId == workspaceId
+        && m.role in ['owner', 'admin', 'member', 'viewer'];
+    }
+
+    function validNotificationSource(n) {
+      return (
+          n.type == 'friend_request'
+          && getAfter(friendRequestPath(n.targetId)).data.fromUid == request.auth.uid
+          && getAfter(friendRequestPath(n.targetId)).data.toUid == n.uid
+          && getAfter(friendRequestPath(n.targetId)).data.status == 'pending'
+          && getAfter(friendRequestPath(n.targetId)).data.createdAt == request.time
+        )
+        || (
+          n.type == 'workspace_invite'
+          && getAfter(invitationPath(n.targetId)).data.fromUid == request.auth.uid
+          && getAfter(invitationPath(n.targetId)).data.toUid == n.uid
+          && getAfter(invitationPath(n.targetId)).data.status == 'pending'
+          && getAfter(invitationPath(n.targetId)).data.createdAt == request.time
+        )
+        || (
+          n.type == 'task'
+          && getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+            .data.changedBy == request.auth.uid
+          && getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+            .data.changedAt == request.time
+          && recipientInWorkspace(n.uid, getAfter(taskPath(
+            getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+              .data.taskId
+          )).data.workspaceId)
+          && (
+            (getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+              .data.status == 'assigned'
+              && getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+                .data.assigneeUid == n.uid)
+            ||
+            (getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+              .data.status in ['accepted', 'rejected', 'completed']
+              && getAfter(taskPath(
+                getAfter(/databases/$(database)/documents/task_assignments/$(n.targetId))
+                  .data.taskId
+              )).data.createdBy == n.uid)
+          )
+        )
+        || (
+          n.type == 'comment'
+          && getAfter(commentPath(n.targetId)).data.authorUid == request.auth.uid
+          && getAfter(commentPath(n.targetId)).data.createdAt == request.time
+          && canAccessCommentTarget(
+            getAfter(commentPath(n.targetId)).data.targetType,
+            getAfter(commentPath(n.targetId)).data.targetId,
+            n.uid
+          )
+          && (
+            (getAfter(commentPath(n.targetId)).data.parentId != ''
+              && get(commentPath(
+                getAfter(commentPath(n.targetId)).data.parentId
+              )).data.authorUid == n.uid)
+            ||
+            (getAfter(commentPath(n.targetId)).data.parentId == ''
+              && commentTargetAuthor(
+                getAfter(commentPath(n.targetId)).data.targetType,
+                getAfter(commentPath(n.targetId)).data.targetId
+              ) == n.uid)
+          )
+        );
+    }
+
+    function validNotification() {
+      let n = request.resource.data;
+      return n.keys().hasOnly(['uid', 'type', 'targetId', 'read', 'createdAt'])
+        && n.uid is string && n.uid != request.auth.uid
+        && n.type in ['friend_request', 'workspace_invite', 'task', 'comment']
+        && n.targetId is string && n.targetId.size() > 0
+        && n.read == false && n.createdAt == request.time
+        && validNotificationSource(n);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if signedIn() && validNotification()
+        && notificationId == request.resource.data.type + "_" + request.resource.data.targetId;
+      allow update: if signedIn() && (
+        (
+          resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+          && request.resource.data.read == true
+        )
+        ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'createdAt'])
+          && notificationId == request.resource.data.type + "_" + request.resource.data.targetId
+          && validNotification()
+        )
+      );
+      allow delete: if false;
+    }
+
+
+    // YAYINLAR, BEĞENİLER VE KAYDEDİLENLER
+    function publicationPath(id) {
+      return /databases/$(database)/documents/publications/$(id);
+    }
+
+    function canReadPublication(id, uid) {
+      let p = get(publicationPath(id)).data;
+      return p.visibility == 'public' || p.authorUid == uid;
+    }
+
+    function publicPublication(id) {
+      return get(publicationPath(id)).data.visibility == 'public';
+    }
+
+    function publisher(workspaceId) {
+      return isMember(workspaceId)
+        && get(memberPath(workspaceId, request.auth.uid)).data.role in ['owner', 'admin'];
+    }
+
+    function validPublication() {
+      let p = request.resource.data;
+      return p.keys().hasOnly([
+          'workspaceId', 'documentId', 'title', 'description', 'visibility',
+          'authorUid', 'publishedAt', 'content', 'bibliography', 'matrix'
+        ])
+        && p.workspaceId is string && p.documentId is string
+        && p.title is string && p.title.size() > 0 && p.title.size() <= 120
+        && p.description is string && p.description.size() <= 2000
+        && p.visibility in ['public', 'private']
+        && p.authorUid is string && p.publishedAt is timestamp
+        && p.content is string && p.content.size() <= 200000
+        && p.bibliography is string && p.bibliography.size() <= 30000
+        && p.matrix is string && p.matrix.size() <= 30000;
+    }
+
+    match /publications/{publicationId} {
+      allow read: if signedIn()
+        && (resource.data.visibility == 'public' || resource.data.authorUid == request.auth.uid);
+      allow create: if signedIn() && validPublication()
+        && publisher(request.resource.data.workspaceId)
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.publishedAt == request.time
+        && get(documentPath(request.resource.data.documentId)).data.workspaceId
+          == request.resource.data.workspaceId
+        && get(documentPath(request.resource.data.documentId)).data.content
+          == request.resource.data.content;
+      allow update: if signedIn() && resource.data.authorUid == request.auth.uid
+        && validPublication()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['title', 'description', 'visibility']);
+      allow delete: if signedIn() && resource.data.authorUid == request.auth.uid;
+    }
+
+    function likeKey(uid, publicationId) {
+      return string(uid.size()) + "_" + uid + "_" + publicationId;
+    }
+
+    match /likes/{id} {
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid
+          || publicPublication(resource.data.publicationId));
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'publicationId', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.publicationId is string
+        && id == likeKey(request.auth.uid, request.resource.data.publicationId)
+        && request.resource.data.createdAt == request.time
+        && publicPublication(request.resource.data.publicationId);
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+      allow update: if false;
+    }
+
+    function savedKey(uid, kind, itemId) {
+      return string(uid.size()) + "_" + uid + "_" + kind + "_" + itemId;
+    }
+
+    match /saved_items/{id} {
+      allow read: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.itemType in ['article', 'publication']
+        && request.resource.data.itemId is string
+        && request.resource.data.itemId.size() > 0
+        && request.resource.data.itemId.size() <= 120
+        && id == savedKey(request.auth.uid, request.resource.data.itemType, request.resource.data.itemId)
+        && request.resource.data.savedAt == request.time
+        && (
+          (
+            request.resource.data.itemType == 'publication'
+            && request.resource.data.keys().hasOnly(['uid', 'itemType', 'itemId', 'savedAt'])
+            && canReadPublication(request.resource.data.itemId, request.auth.uid)
+          )
+          ||
+          (
+            request.resource.data.itemType == 'article'
+            && request.resource.data.keys().hasOnly([
+              'uid', 'itemType', 'itemId', 'savedAt', 'articleTitle', 'articleUrl'
+            ])
+            && request.resource.data.itemId.matches('^[A-Za-z0-9._~-]+$')
+            && request.resource.data.articleTitle is string
+            && request.resource.data.articleTitle.size() > 0
+            && request.resource.data.articleTitle.size() <= 500
+            && request.resource.data.articleUrl == "https://arxiv.org/abs/"
+              + request.resource.data.itemId.replace('~', '/')
+          )
+        );
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+      allow update: if false;
+    }
+
+
+    // HESAP, AI KOTA GÖRÜNÜMÜ VE GERİ BİLDİRİM
+    function hasPremium(uid) {
+      return get(/databases/$(database)/documents/subscriptions/$(uid)).data.plan == 'premium';
+    }
+
+    // Günlük sayaç yalnızca güvenilir sunucu tarafından yazılır.
+    match /ai_usage/{uid} {
+      allow get: if isOwner(uid);
+      allow list, write: if false;
+    }
+
+    function canReadAnalysis(a) {
+      return (
+          a.workspaceId == null
+          && a.articleId is string
+          && a.get('pdfHash', null) == null
+          && a.get('privatePdfRef', null) == null
+          && a.get('sourceId', null) == null
+          && exists(/databases/$(database)/documents/articles/$(a.articleId))
+        )
+        || (
+          a.workspaceId is string
+          && isMember(a.workspaceId)
+          && a.sourceId is string
+          && get(/databases/$(database)/documents/workspace_articles/$(a.sourceId))
+            .data.workspaceId == a.workspaceId
+        );
+    }
+
+    match /paper_analyses/{analysisId} {
+      allow read: if signedIn() && canReadAnalysis(resource.data);
+      allow write: if false;
+    }
+
+    match /feedback/{feedbackId} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'topic', 'message', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.topic is string
+        && request.resource.data.topic.size() > 0
+        && request.resource.data.topic.size() <= 120
+        && request.resource.data.message is string
+        && request.resource.data.message.size() > 0
+        && request.resource.data.message.size() <= 4000
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

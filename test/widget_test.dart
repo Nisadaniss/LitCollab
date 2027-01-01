@@ -1,30 +1,30 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-import 'package:mobil_final/main.dart';
+import 'package:mobil_final/core/theme.dart';
+import 'package:mobil_final/models/record.dart';
+import 'package:mobil_final/widgets/common.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
-
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  test('Sosyal kimlik sıralamadan bağımsızdır', () {
+    expect(pairKey('alice', 'bob'), pairKey('bob', 'alice'));
+    expect(pairKey('alice', 'bob'), isNot(pairKey('alice', 'carol')));
+  });
+  test('Kaydedilen öğe anahtarları kullanıcı ve türü ayırır', () {
+    expect(savedKey('alice', 'article', '123'), '5_alice_article_123');
+    expect(
+      savedKey('alice', 'article', '123'),
+      isNot(savedKey('bob', 'article', '123')),
+    );
+  });
+  testWidgets('LitCollab işareti açık ve koyu temada görünür', (tester) async {
+    for (final brightness in Brightness.values) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LitTheme.build(brightness),
+          home: const Scaffold(body: Center(child: Brand())),
+        ),
+      );
+      expect(find.text('L'), findsOneWidget);
+    }
   });
 }

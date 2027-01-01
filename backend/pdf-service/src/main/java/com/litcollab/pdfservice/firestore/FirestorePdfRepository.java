@@ -140,6 +140,10 @@ public class FirestorePdfRepository {
             if (!reference.exists()) {
                 throw new PdfApiException(HttpStatus.NOT_FOUND, "PDF was not found in this workspace.");
             }
+            Long citationCount = reference.getLong("citationCount");
+            if (citationCount != null && citationCount > 0) {
+                throw new PdfApiException(HttpStatus.CONFLICT, "Remove linked citations before removing this PDF source.");
+            }
             String addedBy = reference.getString("addedBy");
             if (!uid.equals(ownerUid) && !uid.equals(addedBy) && !isManager(role)) {
                 throw new PdfApiException(HttpStatus.FORBIDDEN, "Only the uploader or a workspace manager can remove this PDF.");

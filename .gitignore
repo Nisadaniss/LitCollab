@@ -67,3 +67,19 @@ supabase/.temp/
 .dart_tool/
 build/
 supabase/.temp/
+
+*.bak
+.env
+.env.*
+!.env.example
+*service-account*.json
+*adminsdk*.json
+
+
+# Local credentials and private data
+*.jks
+*.keystore
+*.p12
+*.pfx
+**/private-pdf-storage/
+**/target/

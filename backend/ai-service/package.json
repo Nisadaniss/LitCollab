@@ -1,0 +1,9 @@
+{
+  "name": "litcollab-ai-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"start": "node server.mjs", "test": "node --test"},
+  "dependencies": {"firebase-admin": "^13.0.0", "pdf-lib": "^1.17.1"},
+  "engines": {"node": ">=20"}
+}

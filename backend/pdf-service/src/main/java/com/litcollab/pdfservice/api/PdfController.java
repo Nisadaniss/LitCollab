@@ -59,6 +59,16 @@ public class PdfController {
                 .body(body);
     }
 
+    @GetMapping("/workspaces/{workspaceId}/pdfs/{fileId}/metadata")
+    public PdfUploadResponse metadata(
+            @AuthenticationPrincipal String uid,
+            @PathVariable String workspaceId,
+            @PathVariable String fileId) {
+        StoredPdf pdf = pdfService.readable(uid, workspaceId, fileId);
+        return new PdfUploadResponse(pdf.fileId(), pdf.displayName(), pdf.sizeBytes(),
+                pdf.pageCount(), pdf.sha256(), true);
+    }
+
     @GetMapping("/workspaces/{workspaceId}/pdfs/{fileId}/text")
     public PdfTextResponse extractText(
             @AuthenticationPrincipal String uid,
